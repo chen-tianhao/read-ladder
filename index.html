@@ -107,18 +107,67 @@
 
     <dialog id="paste-dialog" class="sheet">
       <form method="dialog">
-        <h2 data-i18n="paste.title">粘贴一段文字</h2>
-        <p class="muted" data-i18n="paste.desc">
-          中文或英文都可以。建议整段粘贴，标点会自带停顿。
-        </p>
-        <textarea
-          id="paste-text"
-          rows="9"
-          spellcheck="false"
-          data-i18n-placeholder="paste.placeholder"
-          placeholder="把要读的文字粘贴到这里…"
-        ></textarea>
-        <p class="counter" id="paste-counter"></p>
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab is-active" data-tab="text" data-i18n="tab.text">
+            粘贴文本
+          </button>
+          <button type="button" class="tab" data-tab="photo" data-i18n="tab.photo">
+            上传照片
+          </button>
+        </div>
+
+        <section class="pane" data-pane="text">
+          <h2 data-i18n="paste.title">粘贴一段文字</h2>
+          <p class="muted" data-i18n="paste.desc">
+            中文或英文都可以。建议整段粘贴，标点会自带停顿。
+          </p>
+          <textarea
+            id="paste-text"
+            rows="9"
+            spellcheck="false"
+            data-i18n-placeholder="paste.placeholder"
+            placeholder="把要读的文字粘贴到这里…"
+          ></textarea>
+          <p class="counter" id="paste-counter"></p>
+        </section>
+
+        <section class="pane" data-pane="photo" hidden>
+          <p class="notice" data-i18n="ocr.notice">
+            只支持单语种打印稿：一页全中文，或全英文。请不要上传带拼音的教材、中英混排、手写或艺术字。
+          </p>
+
+          <div class="ocr-lang" role="group" aria-labelledby="ocr-lang-label">
+            <span class="tool-label" id="ocr-lang-label" data-i18n="ocr.lang">文字语言</span>
+            <button type="button" class="lv is-active" data-lang="zh">中文</button>
+            <button type="button" class="lv" data-lang="en">English</button>
+          </div>
+
+          <label class="drop" for="ocr-files">
+            <input
+              id="ocr-files"
+              type="file"
+              accept="image/jpeg,image/png,image/webp,image/bmp"
+              multiple
+            />
+            <span data-i18n="ocr.pick">选择照片，最多 5 张</span>
+          </label>
+
+          <ul class="thumbs" id="ocr-thumbs"></ul>
+
+          <p class="hint-sm" data-i18n="ocr.shoot">
+            纸张平铺、正面拍摄、避免阴影与折痕。
+          </p>
+
+          <div class="ocr-status" id="ocr-status" hidden>
+            <div class="bar"><i id="ocr-bar"></i></div>
+            <span id="ocr-status-text"></span>
+          </div>
+
+          <p class="hint-sm" data-i18n="ocr.privacy">
+            识别在你的浏览器里完成，照片不会上传。
+          </p>
+        </section>
+
         <div class="sheet-actions">
           <button type="button" class="btn ghost" id="paste-cancel" data-i18n="action.cancel">
             取消
@@ -128,6 +177,24 @@
           </button>
         </div>
       </form>
+    </dialog>
+
+    <dialog id="editor-dialog" class="sheet wide">
+      <div class="ed-head">
+        <h2 data-i18n="ed.title">校对识别结果</h2>
+        <p class="hint-sm" data-i18n="ed.hint">
+          请对照原图核对标点、数字与拼写；低置信度的行已标黄。
+        </p>
+      </div>
+      <div class="ed-list" id="ed-list"></div>
+      <div class="sheet-actions">
+        <button type="button" class="btn ghost" id="ed-cancel" data-i18n="action.cancel">
+          取消
+        </button>
+        <button type="button" class="btn primary" id="ed-done" data-i18n="ed.done">
+          完成
+        </button>
+      </div>
     </dialog>
 
     <div class="print-head" aria-hidden="true">

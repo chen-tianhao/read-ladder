@@ -1,9 +1,20 @@
 import './style.css';
 import { PASSAGES } from './content';
 import { applyI18n, t } from './i18n';
-import { chunkLang, detectLang, segmentDocument, type Lang, type Level } from './segment';
+import { detectLang, type Lang, type Level } from './segment';
 import { Speaker } from './tts';
 import { loadState, saveState } from './store';
+import {
+  docText,
+  fromPlainText,
+  imageIdsOf,
+  isDocEmpty,
+  type Block,
+  type CustomDoc,
+} from './blocks';
+import { assetUrl, preloadAssets } from './assets';
+import { renderBlocks } from './render-blocks';
+import { initEditor } from './editor';
 
 const $ = <T extends HTMLElement>(id: string): T => {
   const node = document.getElementById(id);
@@ -136,11 +147,20 @@ interface DocView {
   title: string;
   source: string;
   body: string;
+  blocks: Block[];
+}
+
+/** 当前生效的自定义文档：新块模型优先，旧纯文本兜底 */
+function activeCustomDoc(): CustomDoc | null {
+  if (state.customDoc && !isDocEmpty(state.customDoc)) return state.customDoc;
+  if (state.customText.trim()) return fromPlainText(state.customText);
+  return null;
 }
 
 function currentDoc(): DocView {
-  if (state.docId === 'custom' && state.customText.trim()) {
-    const body = state.customText;
+  const custom = activeCustomDoc();
+  if (state.docId === 'custom' && custom) {
+    const body = docText(custom);
     return {
       id: 'custom',
       lang: detectLang(body),
@@ -148,6 +168,7 @@ function currentDoc(): DocView {
       title: t(state.uiLang, 'meta.custom'),
       source: '',
       body,
+      blocks: custom.blocks,
     };
   }
   const p = PASSAGES.find((x) => x.id === state.docId) ?? PASSAGES[0];
@@ -158,67 +179,33 @@ function currentDoc(): DocView {
     title: p.title[state.uiLang],
     source: p.source[state.uiLang],
     body: p.body,
+    blocks: [{ kind: 'text', text: p.body }],
   };
 }
 
 function render(): void {
   const doc = currentDoc();
-  if (state.docId === 'custom' && !state.customText.trim()) state.docId = doc.id;
+  if (state.docId === 'custom' && !activeCustomDoc()) state.docId = PASSAGES[0].id;
 
-  const seg = segmentDocument(doc.body, state.level);
   chunkData = [];
   speakingEl = null;
 
-  const frag = document.createDocumentFragment();
-  let index = 0;
-  const usePinyin = state.pinyin && seg.lang === 'zh' && pinyinFn !== null;
+  const useRuby = state.pinyin && doc.lang === 'zh' && pinyinFn !== null;
+  const total = renderBlocks(ui.reader, doc.blocks, {
+    level: state.level,
+    ruby: useRuby ? fillWithRuby : null,
+    pushChunk: (text, lang) => chunkData.push({ text, lang }),
+  });
 
-  for (const para of seg.paras) {
-    const p = document.createElement('p');
-    p.className = 'para';
-
-    for (const c of para.chunks) {
-      if (c.lead) p.append(document.createTextNode(c.lead));
-
-      const unit = document.createElement('span');
-      unit.className = 'unit';
-      unit.dataset.i = String(index);
-
-      const span = document.createElement('span');
-      span.className = `chunk c${index % 5}`;
-      if (usePinyin) fillWithRuby(span, c.text);
-      else span.textContent = c.text;
-      unit.append(span);
-
-      if (c.trail) {
-        const trail = document.createElement('span');
-        trail.className = 'trail';
-        trail.textContent = c.trail;
-        unit.append(trail);
-      }
-
-      p.append(unit);
-
-      // 英文区块之间塞一个真实空格，复制出来的文本才不会粘在一起
-      if (seg.lang === 'en') p.append(document.createTextNode(' '));
-
-      chunkData.push({ text: c.text + c.trail, lang: chunkLang(c) });
-      index++;
-    }
-
-    frag.append(p);
-  }
-
-  ui.reader.replaceChildren(frag);
-  ui.reader.dataset.lang = seg.lang;
+  ui.reader.dataset.lang = doc.lang;
   ui.reader.dataset.level = String(state.level);
 
   ui.docTitle.textContent = doc.title;
 
   const meta: string[] = [];
   if (doc.age) meta.push(t(state.uiLang, 'meta.age', { n: doc.age }));
-  meta.push(t(state.uiLang, seg.lang === 'zh' ? 'meta.lang.zh' : 'meta.lang.en'));
-  meta.push(t(state.uiLang, 'meta.chunks', { n: index }));
+  meta.push(t(state.uiLang, doc.lang === 'zh' ? 'meta.lang.zh' : 'meta.lang.en'));
+  meta.push(t(state.uiLang, 'meta.chunks', { n: total }));
 
   ui.docMeta.textContent = meta.join(' · ');
   ui.levelHint.textContent = t(state.uiLang, `level.hint.${state.level}`);
@@ -226,8 +213,16 @@ function render(): void {
   lastMeta = meta;
   lastSource = doc.source;
   updatePrintHead();
-  syncPinyin(seg.lang);
+  syncPinyin(doc.lang);
   syncUrl();
+
+  // 插图是异步取出来的，首次渲染可能是占位；补齐后自动重绘一次
+  const missing = imageIdsOf(doc.blocks).filter((id) => !assetUrl(id));
+  if (missing.length) {
+    void preloadAssets(missing).then(() => {
+      if (missing.some((id) => assetUrl(id))) render();
+    });
+  }
 }
 
 function buildLibrary(): void {
@@ -241,14 +236,13 @@ function buildLibrary(): void {
     )}`,
   }));
 
-  if (state.customText.trim()) {
+  const custom = activeCustomDoc();
+  if (custom) {
+    const body = docText(custom);
     entries.unshift({
       id: 'custom',
       title: t(state.uiLang, 'meta.custom'),
-      meta: t(
-        state.uiLang,
-        detectLang(state.customText) === 'zh' ? 'meta.lang.zh' : 'meta.lang.en',
-      ),
+      meta: t(state.uiLang, detectLang(body) === 'zh' ? 'meta.lang.zh' : 'meta.lang.en'),
     });
   }
 
@@ -351,6 +345,18 @@ function toast(message: string): void {
   window.setTimeout(() => el.classList.add('is-out'), 2600);
   window.setTimeout(() => el.remove(), 3200);
 }
+
+const editor = initEditor({
+  state,
+  save: () => saveState(state),
+  onChange: () => {
+    buildLibrary();
+    render();
+    fillVoices();
+  },
+  toast,
+  tr: (key, vars) => t(state.uiLang, key, vars),
+});
 
 function clearHover(): void {
   if (hoverTimer) {
@@ -530,28 +536,7 @@ const setFont = (px: number): void => {
 ui.fsMinus.addEventListener('click', () => setFont(state.fontPx - 1));
 ui.fsPlus.addEventListener('click', () => setFont(state.fontPx + 1));
 
-ui.btnPaste.addEventListener('click', () => {
-  ui.pasteText.value = state.customText;
-  ui.dialog.showModal();
-  window.setTimeout(() => ui.pasteText.focus(), 60);
-});
-
-ui.pasteCancel.addEventListener('click', () => ui.dialog.close());
-
-ui.pasteApply.addEventListener('click', () => {
-  const text = ui.pasteText.value.trim();
-  if (!text) {
-    toast(t(state.uiLang, 'paste.empty'));
-    return;
-  }
-  state.customText = text;
-  state.docId = 'custom';
-  saveState(state);
-  ui.dialog.close();
-  buildLibrary();
-  render();
-  fillVoices();
-});
+ui.btnPaste.addEventListener('click', () => editor.open());
 
 window.addEventListener('beforeprint', () => {
   speaker.stop();

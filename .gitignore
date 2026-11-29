@@ -4,3 +4,11 @@ dist/
 .shots/
 .DS_Store
 *.local
+
+# OCR 阶段 0 验证用的模型与产物，体积大且可重新下载
+sandbox/ocr/models/
+sandbox/out/
+sandbox/pylibs/
+
+# onnxruntime wasm，构建时从 node_modules 复制
+public/ort/

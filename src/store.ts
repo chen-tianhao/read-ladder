@@ -1,4 +1,5 @@
 import type { UiLang } from './i18n';
+import type { CustomDoc } from './blocks';
 import type { Level } from './segment';
 
 const KEY = 'read-ladder:v1';
@@ -10,7 +11,10 @@ export interface State {
   fontPx: number;
   voiceURI: string;
   docId: string;
+  /** 旧版纯文本入口，仅在没有 customDoc 时作为兜底 */
   customText: string;
+  /** 块模型的自定义文档，存在时优先于 customText */
+  customDoc: CustomDoc | null;
   /** 汉字上方显示拼音，默认关闭 */
   pinyin: boolean;
 }
@@ -23,6 +27,7 @@ export const DEFAULTS: State = {
   voiceURI: '',
   docId: 'kitten',
   customText: '',
+  customDoc: null,
   pinyin: false,
 };
 
@@ -35,7 +40,7 @@ export function loadState(): State {
       return { ...DEFAULTS, uiLang: nav.toLowerCase().startsWith('zh') ? 'zh' : 'en' };
     }
     const parsed = JSON.parse(raw) as Partial<State>;
-    return { ...DEFAULTS, ...parsed };
+    return { ...DEFAULTS, ...parsed, customDoc: parsed.customDoc ?? null };
   } catch {
     return { ...DEFAULTS };
   }
