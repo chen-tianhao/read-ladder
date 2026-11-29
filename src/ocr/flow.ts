@@ -32,23 +32,52 @@ export interface FlowResult {
 
 const FIG_MAX_SIDE = 1200;
 
-function median(values: number[]): number {
-  if (!values.length) return 0;
-  const s = [...values].sort((a, b) => a - b);
-  return s[Math.floor(s.length / 2)];
-}
+/** 裁出的图再按内容边界收紧一次，去掉四周多余空白 */
+function trimCanvas(canvas: HTMLCanvasElement, pad = 8): HTMLCanvasElement {
+  const w = canvas.width;
+  const h = canvas.height;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx || w < 8 || h < 8) return canvas;
+  const px = ctx.getImageData(0, 0, w, h).data;
 
-function scaledCanvas(src: HTMLCanvasElement, factor: number): HTMLCanvasElement {
-  const c = document.createElement('canvas');
-  c.width = Math.round(src.width * factor);
-  c.height = Math.round(src.height * factor);
-  const ctx = c.getContext('2d');
-  if (ctx) {
-    ctx.imageSmoothingEnabled = true;
-    ctx.imageSmoothingQuality = 'high';
-    ctx.drawImage(src, 0, 0, c.width, c.height);
+  // 以四角均值作为背景色
+  const at = (x: number, y: number): number => (px[(y * w + x) * 4] + px[(y * w + x) * 4 + 1] + px[(y * w + x) * 4 + 2]) / 3;
+  const bg = (at(0, 0) + at(w - 1, 0) + at(0, h - 1) + at(w - 1, h - 1)) / 4;
+  const near = 26;
+
+  let x0 = w;
+  let y0 = h;
+  let x1 = 0;
+  let y1 = 0;
+  for (let y = 0; y < h; y++) {
+    const off = y * w * 4;
+    for (let x = 0; x < w; x++) {
+      const i = off + x * 4;
+      const v = (px[i] + px[i + 1] + px[i + 2]) / 3;
+      if (Math.abs(v - bg) > near) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+    }
   }
-  return c;
+
+  if (x1 <= x0 || y1 <= y0) return canvas;
+  x0 = Math.max(0, x0 - pad);
+  y0 = Math.max(0, y0 - pad);
+  x1 = Math.min(w - 1, x1 + pad);
+  y1 = Math.min(h - 1, y1 + pad);
+
+  // 收紧幅度不足 4% 就不折腾了
+  if ((x1 - x0) > w * 0.96 && (y1 - y0) > h * 0.96) return canvas;
+
+  const out = document.createElement('canvas');
+  out.width = x1 - x0 + 1;
+  out.height = y1 - y0 + 1;
+  const octx = out.getContext('2d');
+  if (octx) octx.drawImage(canvas, x0, y0, out.width, out.height, 0, 0, out.width, out.height);
+  return out;
 }
 
 async function cropFigure(source: HTMLCanvasElement, box: Box, alt: string): Promise<ImageBlock> {
@@ -58,18 +87,19 @@ async function cropFigure(source: HTMLCanvasElement, box: Box, alt: string): Pro
   const cw = Math.max(1, Math.round(w * factor));
   const ch = Math.max(1, Math.round(h * factor));
 
-  const c = document.createElement('canvas');
-  c.width = cw;
-  c.height = ch;
-  const ctx = c.getContext('2d');
+  const raw = document.createElement('canvas');
+  raw.width = cw;
+  raw.height = ch;
+  const ctx = raw.getContext('2d');
   if (ctx) {
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
     ctx.drawImage(source, box.x0, box.y0, w, h, 0, 0, cw, ch);
   }
 
+  const c = trimCanvas(raw);
   const blob = await new Promise<Blob | null>((resolve) =>
-    c.toBlob((b) => resolve(b), 'image/jpeg', 0.85),
+    c.toBlob((b) => resolve(b), 'image/jpeg', 0.88),
   );
 
   const assetId = newAssetId();
@@ -92,7 +122,7 @@ function dropFormLines(
   blocks.forEach((b, i) => {
     let keep = true;
     if (b.kind === 'text' || b.kind === 'heading') {
-      if (seen < 3) {
+      if (seen < 5) {
         seen++;
         const t = b.text.trim();
         if (!t) keep = false;
@@ -165,26 +195,14 @@ export async function recognizeFiles(
       }[step];
       emit(page, 'prepare', at);
     });
-    let source = prepared.canvas;
+    const source = prepared.canvas;
+    // 识别用灰度，裁图用彩色：两者同尺寸同坐标系
+    const colorSource = prepared.color;
 
     emit(page, 'det', 0);
-    let result: OcrPage = await engine.recognize(source, (stage, ratio) => {
+    const result: OcrPage = await engine.recognize(source, (stage, ratio) => {
       emit(page, stage === 'det' ? 'det' : 'rec', ratio);
     });
-
-    // 分辨率闸门：字太小时放大重跑一次，rec 的输入宽度直接决定清晰度
-    const heights = result.lines.map((l) => l.box.y1 - l.box.y0);
-    const medH = median(heights);
-    if (medH > 0 && medH < 24) {
-      const bigger = scaledCanvas(source, 1.5);
-      const retry = await engine.recognize(bigger, (stage, ratio) => {
-        emit(page, stage === 'det' ? 'det' : 'rec', ratio);
-      });
-      if (retry.lines.length >= result.lines.length) {
-        result = retry;
-        source = bigger;
-      }
-    }
 
     emit(page, 'layout', 0);
     const nodes: PageNode[] = layoutPage(result.lines, source);
@@ -193,7 +211,7 @@ export async function recognizeFiles(
 
     emit(page, 'crop', 0);
     const pageResult = await nodesToBlocks(nodes, (box, caption) =>
-      cropFigure(source, box, caption),
+      cropFigure(colorSource, box, caption),
     );
 
     if (!pageResult.blocks.length) warnings.push(String(page));

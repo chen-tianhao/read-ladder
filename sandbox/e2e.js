@@ -6,7 +6,7 @@ import path from 'node:path';
 const CHROME = 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 const PAGE = process.argv[2] || 'http://127.0.0.1:5173/';
 const OUT = process.argv[3] || 'sandbox/out/e2e.png';
-const PORT = 9335;
+const PORT = 9341;
 const profile = mkdtempSync(path.join(tmpdir(), 'rl-e2e-'));
 
 const chrome = spawn(
@@ -57,7 +57,10 @@ ws.onmessage = (e) => {
   }
   if (m.method === 'Runtime.consoleAPICalled') {
     const line = m.params.type + ': ' + (m.params.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
-    if (!line.includes('CleanUnusedInitializers')) logs.push(line);
+    if (!line.includes('CleanUnusedInitializers')) {
+      logs.push(line);
+      if (line.includes('[stage]')) process.stdout.write('    ' + line + '\n');
+    }
   }
   if (m.method === 'Network.loadingFailed') {
     logs.push('NETFAIL: ' + m.params.errorText + ' type=' + m.params.type);
@@ -188,6 +191,18 @@ if (opened) {
     }))()
   `);
   console.log('after apply:', JSON.stringify(after));
+
+  const blocks = await evalJs(`
+    (() => {
+      const st = JSON.parse(localStorage.getItem('read-ladder:v1') || '{}');
+      const b = (st.customDoc?.blocks || []);
+      return JSON.stringify(b.slice(0, 8).map(x => x.kind === 'table'
+        ? { k: 'table', rows: x.rows.length, first: x.rows[0] }
+        : x.kind === 'image' ? { k: 'image', w: x.w, h: x.h }
+        : { k: x.kind, lv: x.level, s: x.text.slice(0, 60) }), null, 1);
+    })()
+  `);
+  console.log('first blocks:', blocks);
 
   const shot2 = await send('Page.captureScreenshot', { format: 'png' });
   writeFileSync(OUT.replace('.png', '-doc.png'), Buffer.from(shot2.data, 'base64'));

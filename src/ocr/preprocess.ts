@@ -39,7 +39,10 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
 export type PrepStep = 'decode' | 'gray' | 'light' | 'contrast' | 'skew' | 'crop';
 
 export interface Prepared {
+  /** 灰度图，只用于识别 */
   canvas: HTMLCanvasElement;
+  /** 同尺寸同坐标系的彩色图，用于裁切插图 */
+  color: HTMLCanvasElement;
   /** 是否发生过降采样，用于提示 */
   scaled: boolean;
 }
@@ -69,13 +72,13 @@ export async function decodeImage(file: Blob): Promise<ImageBitmap> {
   }
 }
 
-/** 灰度化，RGB 三通道写同值，后续步骤统一按灰度处理 */
-function toGray(img: ImageBitmap, w: number, h: number): HTMLCanvasElement {
-  const c = newCanvas(w, h);
+/** 从彩色画布复制一份灰度图，彩色原图保留下来给裁图用 */
+function grayCopy(color: HTMLCanvasElement): HTMLCanvasElement {
+  const c = newCanvas(color.width, color.height);
   const ctx = c.getContext('2d', { willReadFrequently: true });
   if (!ctx) return c;
-  ctx.drawImage(img, 0, 0, w, h);
-  const data = ctx.getImageData(0, 0, w, h);
+  ctx.drawImage(color, 0, 0);
+  const data = ctx.getImageData(0, 0, color.width, color.height);
   const px = data.data;
   for (let i = 0; i < px.length; i += 4) {
     const v = (px[i] * 299 + px[i + 1] * 587 + px[i + 2] * 114) / 1000;
@@ -260,12 +263,12 @@ function rotate(canvas: HTMLCanvasElement, deg: number): HTMLCanvasElement {
   return out;
 }
 
-/** 用行列投影找纸张边界，去掉桌面与阴影边缘 */
-function cropPage(canvas: HTMLCanvasElement): HTMLCanvasElement {
+/** 用行列投影找纸张边界，返回裁剪框；判断不可靠时返回 null */
+function cropBoxOf(canvas: HTMLCanvasElement): { x: number; y: number; w: number; h: number } | null {
   const w = canvas.width;
   const h = canvas.height;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx || w < 64 || h < 64) return canvas;
+  if (!ctx || w < 64 || h < 64) return null;
   const px = ctx.getImageData(0, 0, w, h).data;
 
   const corner = (x: number, y: number): number => (px[(y * w + x) * 4] + 255) / 2;
@@ -297,7 +300,7 @@ function cropPage(canvas: HTMLCanvasElement): HTMLCanvasElement {
   while (y1 > y0 && rowInk[y1] < rowMin) y1--;
 
   // 裁剪过狠说明判断失败，退回原图
-  if (x1 - x0 < w * 0.3 || y1 - y0 < h * 0.3) return canvas;
+  if (x1 - x0 < w * 0.3 || y1 - y0 < h * 0.3) return null;
 
   const pad = 6;
   x0 = Math.max(0, x0 - pad);
@@ -305,10 +308,18 @@ function cropPage(canvas: HTMLCanvasElement): HTMLCanvasElement {
   x1 = Math.min(w - 1, x1 + pad);
   y1 = Math.min(h - 1, y1 + pad);
 
-  const out = newCanvas(x1 - x0 + 1, y1 - y0 + 1);
-  const octx = out.getContext('2d');
-  if (!octx) return canvas;
-  octx.drawImage(canvas, x0, y0, x1 - x0 + 1, y1 - y0 + 1, 0, 0, out.width, out.height);
+  return { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+}
+
+function cropTo(
+  canvas: HTMLCanvasElement,
+  box: { x: number; y: number; w: number; h: number } | null,
+): HTMLCanvasElement {
+  if (!box) return canvas;
+  const out = newCanvas(box.w, box.h);
+  const ctx = out.getContext('2d');
+  if (!ctx) return canvas;
+  ctx.drawImage(canvas, box.x, box.y, box.w, box.h, 0, 0, box.w, box.h);
   return out;
 }
 
@@ -338,21 +349,35 @@ export async function prepareImage(
   const h = Math.max(1, Math.round(bmp.height * ratio));
 
   await step('gray');
-  let canvas = toGray(bmp, w, h);
+  const color = newCanvas(w, h);
+  const cctx = color.getContext('2d');
+  if (cctx) {
+    cctx.imageSmoothingEnabled = true;
+    cctx.imageSmoothingQuality = 'high';
+    cctx.drawImage(bmp, 0, 0, w, h);
+  }
+  let gray = grayCopy(color);
   bmp.close();
 
   await step('light');
-  normalizeLight(canvas);
+  normalizeLight(gray);
 
   await step('contrast');
-  stretchContrast(canvas);
+  stretchContrast(gray);
 
   await step('skew');
-  const skew = estimateSkew(canvas);
-  if (Math.abs(skew) >= 1.5) canvas = rotate(canvas, skew);
+  const skew = estimateSkew(gray);
+  // 旋转必须同时作用在两张图上，否则裁图坐标与识别坐标错位
+  let colorOut = color;
+  if (Math.abs(skew) >= 1.5) {
+    gray = rotate(gray, skew);
+    colorOut = rotate(color, skew);
+  }
 
   await step('crop');
-  canvas = cropPage(canvas);
+  const box = cropBoxOf(gray);
+  gray = cropTo(gray, box);
+  colorOut = cropTo(colorOut, box);
 
-  return { canvas, scaled: ratio < 1 };
+  return { canvas: gray, color: colorOut, scaled: ratio < 1 };
 }

@@ -8,7 +8,7 @@
  */
 
 import { assetUrl } from './assets';
-import { tableLine, type Block } from './blocks';
+import type { Block } from './blocks';
 import {
   chunkLang,
   segmentDocument,
@@ -139,15 +139,25 @@ export function renderBlocks(host: HTMLElement, blocks: Block[], ctx: RenderCtx)
     if (block.kind === 'table') {
       const wrap = document.createElement('div');
       wrap.className = 'doc-table';
-      for (const row of block.rows) {
-        const line = tableLine(row);
-        if (!line) continue;
-        const seg = segmentDocument(line, ctx.level);
-        const p = document.createElement('p');
-        p.className = 'para is-row';
-        index = placeParagraph(p, seg, ctx, index);
-        wrap.append(p);
-      }
+      const cols = Math.max(1, ...block.rows.map((r) => r.length));
+      wrap.style.setProperty('--cols', String(cols));
+
+      block.rows.forEach((row, r) => {
+        const tr = document.createElement('div');
+        tr.className = r === 0 ? 'trow thead' : 'trow';
+        for (let c = 0; c < cols; c++) {
+          const cell = document.createElement('div');
+          cell.className = 'tcell';
+          const text = (row[c] ?? '').trim();
+          if (text) {
+            const seg = segmentDocument(text, ctx.level);
+            index = placeParagraph(cell, seg, ctx, index);
+          }
+          tr.append(cell);
+        }
+        wrap.append(tr);
+      });
+
       if (wrap.childElementCount) frag.append(wrap);
       continue;
     }

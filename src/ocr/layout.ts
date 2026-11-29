@@ -13,7 +13,7 @@ import type { Block, ImageBlock } from '../blocks';
 import type { Box, OcrLine } from './types';
 
 export type PageNode =
-  | { type: 'text'; text: string; heading: 0 | 1 | 2; conf: number }
+  | { type: 'text'; text: string; heading: 0 | 1 | 2; conf: number; x?: number }
   | { type: 'table'; rows: string[][] }
   | { type: 'figure'; box: Box; caption: string };
 
@@ -95,7 +95,7 @@ export function findFigures(
   if (!inkTotal) return [];
 
   // 文本行占的区域不算图形；表格区域整块排除，否则网格线会被当插图
-  const pad = 3;
+  const pad = 2;
   const blocks = [...lines.map((l) => l.box), ...exclude];
   for (const line of lines.map((l) => ({ box: l.box }))) {
     void line;
@@ -185,8 +185,10 @@ export function findFigures(
     const areaRatio = (bw * bh) / pageArea;
     if (areaRatio < 0.0025 || areaRatio > 0.6) continue;
 
-    // 贴页边的框多半是页边距或装订阴影
+    // 贴页边的框多半是页边距、装订阴影或纸边
     if (box.x0 < w * 0.03 && box.x1 > w * 0.97) continue;
+    if (box.x1 > w * 0.985 && bw < w * 0.12) continue;
+    if (box.x0 < w * 0.015 && bw < w * 0.12) continue;
     if (box.y0 < h * 0.02 && box.y1 > h * 0.98) continue;
 
     // 框里塞了多个文本行的，是版面区域而不是插图
@@ -195,9 +197,20 @@ export function findFigures(
     ).length;
     if (inside >= 3) continue;
 
+    // 罩住「完整成句的文字」的框不是插图，多半是切在标题或正文上的假框。
+    // 不能只看重叠比例：插图内部的孤立符号（如电池上的 +、开关里的 M）
+    // 同样落在框内，但它们又短又低置信，不应据此否掉整张图。
+    const coversText = lines.some(
+      (l) =>
+        l.text.trim().length >= 8 &&
+        l.conf > 0.6 &&
+        intersect(l.box, box) / Math.max(1, area(l.box)) > 0.7,
+    );
+    if (coversText) continue;
+
     const density = inkDensity(box, ink, mw, mh, STEP);
     // 细线框（强调框的边框）密度很低，靠这一条排掉
-    if (density < 0.05) continue;
+    if (density < 0.035) continue;
 
     found.push({ box, score: density * bw * bh });
   }
@@ -267,7 +280,11 @@ function inkDensity(
 }
 
 /** 表格：同一水平带上有多个互不重叠的框，且连续出现至少两带 */
-function findTableRows(lines: OcrLine[], m: Metrics): Map<number, number[]> {
+function findTableRows(
+  lines: OcrLine[],
+  m: Metrics,
+  skip: Set<number> = new Set(),
+): Map<number, number[]> {
   const groups: number[][] = [];
   let current: number[] = [0];
 
@@ -286,7 +303,7 @@ function findTableRows(lines: OcrLine[], m: Metrics): Map<number, number[]> {
   // 只保留「一带有 ≥2 个水平分离的框」的连续组
   const rowGroups: number[][] = [];
   for (const g of groups) {
-    if (g.length >= 2) {
+    if (g.length >= 2 && !g.every((i) => skip.has(i))) {
       const sorted = [...g].sort((a, b) => lines[a].box.x0 - lines[b].box.x0);
       let separated = true;
       for (let i = 1; i < sorted.length; i++) {
@@ -321,13 +338,42 @@ function findTableRows(lines: OcrLine[], m: Metrics): Map<number, number[]> {
   return result;
 }
 
+/** 图框下方、水平重叠足够的行判为该图的图注 */
+function assignCaptions(lines: OcrLine[], figures: Box[], m: Metrics): Map<number, number> {
+  const map = new Map<number, number>();
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    let best = -1;
+    let bestOverlap = 0.6;
+    for (let f = 0; f < figures.length; f++) {
+      const fb = figures[f];
+      const dy = line.box.y0 - fb.y1;
+      const reach = Math.max(m.medianH * 2.2, 72);
+      if (dy < -4 || dy > reach) continue;
+      const ov = overlapRatio(line.box, fb);
+      if (ov > bestOverlap) {
+        bestOverlap = ov;
+        best = f;
+      }
+    }
+    if (best >= 0) map.set(i, best);
+  }
+  return map;
+}
+
 /** 单页 → 有序节点 */
 export function layoutPage(lines: OcrLine[], gray: HTMLCanvasElement): PageNode[] {
   const kept = lines.filter((l) => l.text.trim());
   if (!kept.length) return [];
 
   const m = metricsOf(kept);
-  const tableMap = findTableRows(kept, m);
+
+  // 第一轮：先按图形像素找图，绑图注
+  let figureBoxes = findFigures(kept, gray, 8, []);
+  let captionOf = assignCaptions(kept, figureBoxes, m);
+
+  // 图注行不能进表格，否则并排图注会被当成表头
+  const tableMap = findTableRows(kept, m, new Set(captionOf.keys()));
 
   // 把表格整体的矩形算出来，插图检测要整块跳过它
   const tableBoxes: Box[] = [];
@@ -344,27 +390,9 @@ export function layoutPage(lines: OcrLine[], gray: HTMLCanvasElement): PageNode[
     });
   }
 
-  const figureBoxes = findFigures(kept, gray, 8, tableBoxes);
-
-  // 图注：图框下方 1.6 倍行高内、水平重叠超过 60% 的行
-  const captionOf = new Map<number, number>();
-  for (let i = 0; i < kept.length; i++) {
-    const line = kept[i];
-    let best = -1;
-    let bestOverlap = 0.6;
-    for (let f = 0; f < figureBoxes.length; f++) {
-      const fb = figureBoxes[f];
-      const dy = line.box.y0 - fb.y1;
-      const reach = Math.max(m.medianH * 2.2, 72);
-      if (dy < -4 || dy > reach) continue;
-      const ov = overlapRatio(line.box, fb);
-      if (ov > bestOverlap) {
-        bestOverlap = ov;
-        best = f;
-      }
-    }
-    if (best >= 0) captionOf.set(i, best);
-  }
+  // 第二轮：排除表格区域后重找插图，图注也跟着重绑一次
+  figureBoxes = findFigures(kept, gray, 8, tableBoxes);
+  captionOf = assignCaptions(kept, figureBoxes, m);
 
   // 落在插图内部的文本行不参与正文（图形里的符号、标签）
   const insideFigure = new Set<number>();
@@ -379,6 +407,8 @@ export function layoutPage(lines: OcrLine[], gray: HTMLCanvasElement): PageNode[
   }
 
   const consumed = new Set<number>(insideFigure);
+  // 图注只通过插图块输出一次，不能再进正文段落，否则会重复一遍
+  for (const k of captionOf.keys()) consumed.add(k);
 
   const nodes: (PageNode & { y: number })[] = [];
 
@@ -410,14 +440,26 @@ export function layoutPage(lines: OcrLine[], gray: HTMLCanvasElement): PageNode[
 
     if (allRows.length >= 2) {
       nodes.push({ type: 'table', rows: allRows, y: kept[root].box.y0 });
+    } else if (row.length >= 2) {
+      // 并排的两个元素（例如左右图各自的图注）要各自成段
+      for (const k of row) {
+        nodes.push({
+          type: 'text',
+          text: kept[k].text.trim(),
+          heading: 0,
+          conf: kept[k].conf,
+          y: kept[k].box.y0,
+          x: kept[k].box.x0,
+        });
+      }
     } else {
-      // 只有一行的多半是并排图注或插图里的符号，按普通段落处理
       nodes.push({
         type: 'text',
         text: allRows[0].filter(Boolean).join(' '),
         heading: 0,
         conf: kept[root].conf,
         y: kept[root].box.y0,
+        x: kept[root].box.x0,
       });
     }
   }
@@ -441,7 +483,7 @@ export function layoutPage(lines: OcrLine[], gray: HTMLCanvasElement): PageNode[
       heading = 1;
     }
     const conf = para.reduce((sum, i) => sum + kept[i].conf, 0) / para.length;
-    nodes.push({ type: 'text', text, heading, conf, y: first.box.y0 });
+    nodes.push({ type: 'text', text, heading, conf, y: first.box.y0, x: first.box.x0 });
     para = [];
   };
 
@@ -475,10 +517,18 @@ export function layoutPage(lines: OcrLine[], gray: HTMLCanvasElement): PageNode[
     nodes.push({ type: 'figure', box: figureBoxes[f], caption, y: figureBoxes[f].y0 });
   }
 
-  nodes.sort((a, b) => a.y - b.y);
+  // 同一水平线上并排的插图，按从左到右排
+  const xOf = (n: (typeof nodes)[number]): number => {
+    if (n.type === 'figure') return n.box.x0;
+    return n.type === 'text' ? (n.x ?? 0) : 0;
+  };
+  nodes.sort((a, b) => {
+    if (Math.abs(a.y - b.y) > 12) return a.y - b.y;
+    return xOf(a) - xOf(b);
+  });
   return nodes.map((n) => {
     if (n.type === 'text') {
-      return { type: 'text', text: n.text, heading: n.heading, conf: n.conf };
+      return { type: 'text', text: n.text, heading: n.heading, conf: n.conf, x: n.x };
     }
     if (n.type === 'table') return { type: 'table', rows: n.rows };
     return { type: 'figure', box: n.box, caption: n.caption };
